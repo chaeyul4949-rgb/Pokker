@@ -1,4 +1,4 @@
--- 잔디 만지고 아우라 얻기 : 화면(UI) 스크립트
+-- 잔디를 만지고 아우라로 대결하세요! : 화면(UI) 스크립트
 -- 위치: StarterPlayer > StarterPlayerScripts 안의 LocalScript
 
 local Players = game:GetService("Players")
