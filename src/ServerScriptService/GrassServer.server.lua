@@ -2,6 +2,7 @@
 -- 위치: ServerScriptService 안의 Script
 -- 맵, 아우라 점수, 대결 판정을 모두 여기서 처리합니다.
 
+local DataStoreService = game:GetService("DataStoreService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
@@ -28,6 +29,7 @@ local TOUCH_COOLDOWN = 0.15 -- 잔디 만지기 최소 간격(초)
 local INVITE_TIME = 10 -- 대결 신청 유효 시간(초)
 local DUEL_TIME = 5 -- 연타 시간(초)
 local MAX_TAPS_PER_SECOND = 15 -- 오토클리커 방지
+local AUTOSAVE_TIME = 120 -- 자동 저장 간격(초)
 local LOSE_RATE = 0.1 -- 지면 잃는 비율 (0.1 = 10%)
 
 ------------------------------------------------------------
@@ -149,12 +151,60 @@ type Data = {
 	lastTouch: number,
 	auraStat: IntValue,
 	winStat: IntValue,
+	canSave: boolean,
 }
 type Duel = { taps: { [Player]: number }, active: boolean }
 
 local dataOf: { [Player]: Data } = {}
 local duelOf: { [Player]: Duel } = {}
 local inviteTo: { [Player]: { from: Player, expires: number } } = {}
+
+------------------------------------------------------------
+-- 저장
+------------------------------------------------------------
+-- 아직 게시하지 않은 맵에서는 저장소를 열 수 없어서 저장 없이 진행합니다.
+local storeOk, store = pcall(function()
+	return DataStoreService:GetDataStore("GrassAura_v1")
+end)
+if not storeOk then
+	warn("저장 기능을 쓸 수 없어요 (게시 후 사용 가능):", store)
+end
+
+local function loadSave(player: Player): (boolean, any)
+	if not storeOk then
+		return false, nil
+	end
+	for attempt = 1, 3 do
+		local ok, result = pcall(function()
+			return store:GetAsync(`player_{player.UserId}`)
+		end)
+		if ok then
+			return true, result
+		end
+		warn("불러오기 실패:", result)
+		if attempt < 3 then
+			task.wait(1)
+		end
+	end
+	return false, nil
+end
+
+local function saveData(player: Player, data: Data)
+	-- 불러오기에 실패한 사람은 저장하지 않습니다. 기존 기록을 0으로 덮어쓰지 않기 위해서예요.
+	if not data.canSave then
+		return
+	end
+	local ok, message = pcall(function()
+		store:SetAsync(`player_{player.UserId}`, {
+			aura = data.aura,
+			best = data.best,
+			wins = data.winStat.Value,
+		})
+	end)
+	if not ok then
+		warn("저장 실패:", message)
+	end
+end
 
 local function getTitle(aura: number)
 	local result = TITLES[1]
@@ -266,10 +316,14 @@ local function setupCharacter(player: Player, character: Model)
 	updateLook(player)
 end
 
+local joined: { [Player]: boolean } = {}
+
 local function onPlayerAdded(player: Player)
-	if dataOf[player] then
+	if joined[player] then
 		return
 	end
+	joined[player] = true
+
 	local stats = Instance.new("Folder")
 	stats.Name = "leaderstats"
 
@@ -282,13 +336,33 @@ local function onPlayerAdded(player: Player)
 	winStat.Parent = stats
 
 	stats.Parent = player
-	dataOf[player] = { aura = 0, best = 0, lastTouch = 0, auraStat = auraStat, winStat = winStat }
-
 	player.CharacterAdded:Connect(function(character)
 		setupCharacter(player, character)
 	end)
 	if player.Character then
-		setupCharacter(player, player.Character)
+		task.spawn(setupCharacter, player, player.Character)
+	end
+
+	local loaded, save = loadSave(player)
+	if not joined[player] then
+		return -- 불러오는 동안 나간 경우
+	end
+	local data: Data = {
+		aura = 0,
+		best = 0,
+		lastTouch = 0,
+		auraStat = auraStat,
+		winStat = winStat,
+		canSave = loaded,
+	}
+	if type(save) == "table" then
+		data.best = save.best or 0
+		winStat.Value = save.wins or 0
+	end
+	dataOf[player] = data
+	setAura(player, data, if type(save) == "table" then save.aura or 0 else 0)
+	if not loaded then
+		notifyRemote:FireClient(player, "Toast", "⚠️ 저장을 불러오지 못했어요. 이번 기록은 저장되지 않아요")
 	end
 end
 
@@ -407,6 +481,12 @@ local function runDuel(a: Player, b: Player)
 	setAura(loser, loseData, loseData.aura - lost)
 	setAura(winner, winData, winData.aura + lost)
 	winData.winStat.Value += 1
+	-- 대결 도중 나간 사람은 이미 저장됐으므로, 깎인 점수로 다시 저장합니다.
+	for player, data in { [a] = dataA, [b] = dataB } do
+		if not joined[player] then
+			task.spawn(saveData, player, data)
+		end
+	end
 
 	for _, player in { a, b } do
 		local root = getRoot(player)
@@ -471,7 +551,36 @@ for _, player in Players:GetPlayers() do
 end
 
 Players.PlayerRemoving:Connect(function(player)
+	local data = dataOf[player]
+	joined[player] = nil
 	dataOf[player] = nil
 	inviteTo[player] = nil
+	if data then
+		saveData(player, data)
+	end
 	-- 대결 중이면 runDuel이 패배 처리 후 duelOf를 정리합니다.
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(AUTOSAVE_TIME)
+		for player, data in table.clone(dataOf) do
+			task.spawn(saveData, player, data)
+		end
+	end
+end)
+
+-- 서버가 꺼질 때 남아 있는 사람을 모두 저장하고 기다립니다.
+game:BindToClose(function()
+	local left = 0
+	for player, data in table.clone(dataOf) do
+		left += 1
+		task.spawn(function()
+			saveData(player, data)
+			left -= 1
+		end)
+	end
+	while left > 0 do
+		task.wait()
+	end
 end)
